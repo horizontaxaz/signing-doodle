@@ -1,0 +1,112 @@
+--- /tmp/sign-release.orig.yml	2026-12-04 06:49:17.777172247 -0800
++++ .github/workflows/sign-release.yml	2026-12-04 06:49:17.798699909 -0800
+@@ -28,6 +28,7 @@
+         type: choice
+         options:
+           - azure-artifact-signing
++          - azure-key-vault
+           - pfx
+       platforms:
+         description: 'Platforms to sign (a partial run CLAIMS the version — see below)'
+@@ -101,8 +102,8 @@
+             *) echo "::error::platforms '$PLATFORMS' is not one of: all, windows, macos"; exit 1 ;;
+           esac
+           case "$SIGNING_MODE" in
+-            azure-artifact-signing|pfx) ;;
+-            *) echo "::error::signing-mode '$SIGNING_MODE' is not one of: azure-artifact-signing, pfx"; exit 1 ;;
++            azure-artifact-signing|azure-key-vault|pfx) ;;
++            *) echo "::error::signing-mode '$SIGNING_MODE' is not one of: azure-artifact-signing, azure-key-vault, pfx"; exit 1 ;;
+           esac
+           echo "inputs ok: platforms=$PLATFORMS signing-mode=$SIGNING_MODE"
+ 
+@@ -231,8 +232,40 @@
+             }
+           }
+ 
++      # azure-key-vault mode: an OV/EV certificate (e.g. GlobalSign) whose
++      # non-exportable RSA-HSM key lives in Azure Key Vault. AzureSignTool signs
++      # remotely; the private key never leaves the vault. The OIDC app needs
++      # "Key Vault Crypto User" + "Key Vault Certificate User" on the vault.
++      - name: Validate Key Vault signing secrets
++        if: inputs.signing-mode == 'azure-key-vault' && inputs.dry-run == false
++        shell: pwsh
++        env:
++          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
++          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
++          AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
++          AZURE_KEY_VAULT_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_CERTIFICATE }}
++        run: |
++          $required = @("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_KEY_VAULT_URL", "AZURE_KEY_VAULT_CERTIFICATE")
++          foreach ($name in $required) {
++            if ([string]::IsNullOrWhiteSpace((Get-Item "env:$name" -ErrorAction SilentlyContinue).Value)) {
++              throw "Missing required signing secret: $name"
++            }
++          }
++          if ($env:AZURE_KEY_VAULT_URL -notmatch '^https://[a-z0-9-]+\.vault\.azure\.net/?$') {
++            throw "AZURE_KEY_VAULT_URL must look like https://<vault-name>.vault.azure.net"
++          }
++
++      - name: Install AzureSignTool (pinned)
++        if: inputs.signing-mode == 'azure-key-vault' && inputs.dry-run == false
++        shell: pwsh
++        run: |
++          # 7.0.1 is the newest release that still runs on the .NET 8 SDK set up above.
++          dotnet tool install --global AzureSignTool --version 7.0.1
++          if ($LASTEXITCODE -ne 0) { throw "AzureSignTool install failed with exit code $LASTEXITCODE" }
++          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
++
+       - name: Azure Login (OIDC)
+-        if: inputs.signing-mode == 'azure-artifact-signing' && inputs.dry-run == false
++        if: (inputs.signing-mode == 'azure-artifact-signing' || inputs.signing-mode == 'azure-key-vault') && inputs.dry-run == false
+         uses: azure/login@532459ea530d8321f2fb9bb10d1e0bcf23869a43 # v3
+         with:
+           client-id: ${{ secrets.AZURE_CLIENT_ID }}
+@@ -312,6 +345,28 @@
+             if ($LASTEXITCODE -ne 0) { throw "signtool failed for $f with exit code $LASTEXITCODE" }
+           }
+ 
++      - name: Sign EXEs (Azure Key Vault)
++        if: inputs.signing-mode == 'azure-key-vault' && inputs.dry-run == false
++        shell: pwsh
++        env:
++          AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
++          AZURE_KEY_VAULT_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_CERTIFICATE }}
++          KV_TIMESTAMP_URL: ${{ vars.KV_TIMESTAMP_URL || 'http://timestamp.globalsign.com/tsa/r6advanced1' }}
++        run: |
++          $ErrorActionPreference = "Stop"
++          $targets = @(
++            "dist\breeze-agent-windows-amd64.exe",
++            "dist\breeze-backup-windows-amd64.exe",
++            "dist\breeze-watchdog-windows-amd64.exe",
++            "dist\breeze-user-helper-windows-amd64.exe"
++          )
++          foreach ($f in $targets) {
++            # -kvm uses the Azure CLI session from the OIDC login step (no client secret).
++            AzureSignTool sign -kvu $env:AZURE_KEY_VAULT_URL -kvc $env:AZURE_KEY_VAULT_CERTIFICATE -kvm `
++              -fd sha256 -tr $env:KV_TIMESTAMP_URL -td sha256 -v $f
++            if ($LASTEXITCODE -ne 0) { throw "AzureSignTool failed for $f with exit code $LASTEXITCODE" }
++          }
++
+       - name: Build MSI
+         shell: pwsh
+         env:
+@@ -391,6 +446,19 @@
+           & $signtool sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_PFX_PASSWORD /tr $env:PFX_TIMESTAMP_URL /td SHA256 "dist\breeze-agent.msi"
+           if ($LASTEXITCODE -ne 0) { throw "signtool failed for MSI with exit code $LASTEXITCODE" }
+ 
++      - name: Sign MSI (Azure Key Vault)
++        if: inputs.signing-mode == 'azure-key-vault' && inputs.dry-run == false
++        shell: pwsh
++        env:
++          AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
++          AZURE_KEY_VAULT_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_CERTIFICATE }}
++          KV_TIMESTAMP_URL: ${{ vars.KV_TIMESTAMP_URL || 'http://timestamp.globalsign.com/tsa/r6advanced1' }}
++        run: |
++          $ErrorActionPreference = "Stop"
++          AzureSignTool sign -kvu $env:AZURE_KEY_VAULT_URL -kvc $env:AZURE_KEY_VAULT_CERTIFICATE -kvm `
++            -fd sha256 -tr $env:KV_TIMESTAMP_URL -td sha256 -v "dist\breeze-agent.msi"
++          if ($LASTEXITCODE -ne 0) { throw "AzureSignTool failed for MSI with exit code $LASTEXITCODE" }
++
+       - name: Remove PFX from disk
+         if: always() && inputs.signing-mode == 'pfx'
+         shell: pwsh
