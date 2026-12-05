@@ -30,6 +30,15 @@ on:
           - azure-artifact-signing
           - azure-key-vault
           - pfx
+      msi-signing-policy:
+        description: 'Windows MSI cert policy for azure-key-vault (strict = require separate MSI cert; fallback = use MSI cert if set, else agent cert; same-as-agent = always use agent cert)'
+        required: true
+        default: strict
+        type: choice
+        options:
+          - strict
+          - fallback
+          - same-as-agent
       platforms:
         description: 'Platforms to sign (a partial run CLAIMS the version — see below)'
         required: true
@@ -52,6 +61,10 @@ on:
       signing-mode:
         required: false
         default: azure-artifact-signing
+        type: string
+      msi-signing-policy:
+        required: false
+        default: strict
         type: string
       platforms:
         required: false
@@ -91,6 +104,7 @@ jobs:
         env:
           PLATFORMS: ${{ inputs.platforms }}
           SIGNING_MODE: ${{ inputs.signing-mode }}
+          MSI_SIGNING_POLICY: ${{ inputs.msi-signing-policy }}
         run: |
           set -euo pipefail
           # The `choice` enums only constrain workflow_dispatch. On the
@@ -105,7 +119,11 @@ jobs:
             azure-artifact-signing|azure-key-vault|pfx) ;;
             *) echo "::error::signing-mode '$SIGNING_MODE' is not one of: azure-artifact-signing, azure-key-vault, pfx"; exit 1 ;;
           esac
-          echo "inputs ok: platforms=$PLATFORMS signing-mode=$SIGNING_MODE"
+          case "$MSI_SIGNING_POLICY" in
+            strict|fallback|same-as-agent) ;;
+            *) echo "::error::msi-signing-policy '$MSI_SIGNING_POLICY' is not one of: strict, fallback, same-as-agent"; exit 1 ;;
+          esac
+          echo "inputs ok: platforms=$PLATFORMS signing-mode=$SIGNING_MODE msi-signing-policy=$MSI_SIGNING_POLICY"
 
       - name: Refuse to overwrite an existing release
         if: inputs.dry-run == false
@@ -235,16 +253,22 @@ jobs:
       # azure-key-vault mode: an OV/EV certificate (e.g. GlobalSign) whose
       # non-exportable RSA-HSM key lives in Azure Key Vault. AzureSignTool signs
       # remotely; the private key never leaves the vault. The OIDC app needs
-      # "Key Vault Crypto User" + "Key Vault Certificate User" on the vault.
+      # "Key Vault Crypto User" + "Key Vault Certificate User" on every vault used.
+      # MSI signing can use a separate certificate (and optionally a separate Key
+      # Vault via AZURE_KEY_VAULT_MSI_URL; when unset, AZURE_KEY_VAULT_URL is used).
       - name: Validate Key Vault signing secrets
         if: inputs.signing-mode == 'azure-key-vault' && inputs.dry-run == false
         shell: pwsh
         env:
+          MSI_SIGNING_POLICY: ${{ inputs.msi-signing-policy }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
           AZURE_KEY_VAULT_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_CERTIFICATE }}
+          AZURE_KEY_VAULT_MSI_URL: ${{ secrets.AZURE_KEY_VAULT_MSI_URL }}
+          AZURE_KEY_VAULT_MSI_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_MSI_CERTIFICATE }}
         run: |
+          $ErrorActionPreference = "Stop"
           $required = @("AZURE_CLIENT_ID", "AZURE_TENANT_ID", "AZURE_KEY_VAULT_URL", "AZURE_KEY_VAULT_CERTIFICATE")
           foreach ($name in $required) {
             if ([string]::IsNullOrWhiteSpace((Get-Item "env:$name" -ErrorAction SilentlyContinue).Value)) {
@@ -253,6 +277,46 @@ jobs:
           }
           if ($env:AZURE_KEY_VAULT_URL -notmatch '^https://[a-z0-9-]+\.vault\.azure\.net/?$') {
             throw "AZURE_KEY_VAULT_URL must look like https://<vault-name>.vault.azure.net"
+          }
+
+          $hasMsiCert = -not [string]::IsNullOrWhiteSpace($env:AZURE_KEY_VAULT_MSI_CERTIFICATE)
+          $hasMsiVault = -not [string]::IsNullOrWhiteSpace($env:AZURE_KEY_VAULT_MSI_URL)
+
+          if ($env:MSI_SIGNING_POLICY -eq "strict") {
+            if (-not $hasMsiCert) {
+              throw "Missing required signing secret: AZURE_KEY_VAULT_MSI_CERTIFICATE (msi-signing-policy is 'strict'; switch to 'fallback' or 'same-as-agent' to reuse the agent cert)"
+            }
+            if ($hasMsiVault -and $env:AZURE_KEY_VAULT_MSI_URL -notmatch '^https://[a-z0-9-]+\.vault\.azure\.net/?$') {
+              throw "AZURE_KEY_VAULT_MSI_URL must look like https://<vault-name>.vault.azure.net"
+            }
+            $effectiveMsiVault = if ($hasMsiVault) { $env:AZURE_KEY_VAULT_MSI_URL } else { $env:AZURE_KEY_VAULT_URL }
+            $normAgentVault = $env:AZURE_KEY_VAULT_URL.TrimEnd('/').ToLowerInvariant()
+            $normMsiVault = $effectiveMsiVault.TrimEnd('/').ToLowerInvariant()
+            if ($normMsiVault -eq $normAgentVault -and $env:AZURE_KEY_VAULT_MSI_CERTIFICATE.Trim() -eq $env:AZURE_KEY_VAULT_CERTIFICATE.Trim()) {
+              throw "msi-signing-policy is 'strict', but AZURE_KEY_VAULT_MSI_CERTIFICATE points to the same vault and certificate as AZURE_KEY_VAULT_CERTIFICATE. Use a distinct certificate or switch msi-signing-policy to 'same-as-agent'."
+            }
+            $vaultMode = if ($hasMsiVault -and $normMsiVault -ne $normAgentVault) { "separate Key Vault" } else { "same Key Vault" }
+            Write-Host "Key Vault config ok: strict MSI signing enabled ($vaultMode)"
+          }
+          elseif ($env:MSI_SIGNING_POLICY -eq "fallback") {
+            if ($hasMsiCert) {
+              if ($hasMsiVault -and $env:AZURE_KEY_VAULT_MSI_URL -notmatch '^https://[a-z0-9-]+\.vault\.azure\.net/?$') {
+                throw "AZURE_KEY_VAULT_MSI_URL must look like https://<vault-name>.vault.azure.net"
+              }
+              $vaultMode = if ($hasMsiVault) { "AZURE_KEY_VAULT_MSI_URL" } else { "same Key Vault (AZURE_KEY_VAULT_URL)" }
+              Write-Host "Key Vault config ok: MSI will use dedicated cert from $vaultMode (policy=fallback)"
+            }
+            else {
+              if ($hasMsiVault) {
+                Write-Host "::warning::AZURE_KEY_VAULT_MSI_URL is set, but AZURE_KEY_VAULT_MSI_CERTIFICATE is empty — falling back to agent certificate for MSI."
+              }
+              else {
+                Write-Host "Key Vault config ok: AZURE_KEY_VAULT_MSI_CERTIFICATE not set — falling back to agent certificate for MSI."
+              }
+            }
+          }
+          else {
+            Write-Host "Key Vault config ok: MSI will use agent certificate (policy=same-as-agent)"
           }
 
       - name: Install AzureSignTool (pinned)
@@ -450,13 +514,48 @@ jobs:
         if: inputs.signing-mode == 'azure-key-vault' && inputs.dry-run == false
         shell: pwsh
         env:
+          MSI_SIGNING_POLICY: ${{ inputs.msi-signing-policy }}
           AZURE_KEY_VAULT_URL: ${{ secrets.AZURE_KEY_VAULT_URL }}
           AZURE_KEY_VAULT_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_CERTIFICATE }}
+          AZURE_KEY_VAULT_MSI_URL: ${{ secrets.AZURE_KEY_VAULT_MSI_URL }}
+          AZURE_KEY_VAULT_MSI_CERTIFICATE: ${{ secrets.AZURE_KEY_VAULT_MSI_CERTIFICATE }}
           KV_TIMESTAMP_URL: ${{ vars.KV_TIMESTAMP_URL || 'http://timestamp.globalsign.com/tsa/r6advanced1' }}
+          KV_MSI_TIMESTAMP_URL: ${{ vars.KV_MSI_TIMESTAMP_URL }}
         run: |
           $ErrorActionPreference = "Stop"
-          AzureSignTool sign -kvu $env:AZURE_KEY_VAULT_URL -kvc $env:AZURE_KEY_VAULT_CERTIFICATE -kvm `
-            -fd sha256 -tr $env:KV_TIMESTAMP_URL -td sha256 -v "dist\breeze-agent.msi"
+          $useMsiCert = $false
+          if ($env:MSI_SIGNING_POLICY -eq "strict") {
+            $useMsiCert = $true
+          }
+          elseif ($env:MSI_SIGNING_POLICY -eq "fallback" -and -not [string]::IsNullOrWhiteSpace($env:AZURE_KEY_VAULT_MSI_CERTIFICATE)) {
+            $useMsiCert = $true
+          }
+
+          if ($useMsiCert) {
+            $vaultUrl = if (-not [string]::IsNullOrWhiteSpace($env:AZURE_KEY_VAULT_MSI_URL)) {
+              $env:AZURE_KEY_VAULT_MSI_URL
+            }
+            else {
+              $env:AZURE_KEY_VAULT_URL
+            }
+            $certName = $env:AZURE_KEY_VAULT_MSI_CERTIFICATE
+            $tsaUrl = if (-not [string]::IsNullOrWhiteSpace($env:KV_MSI_TIMESTAMP_URL)) {
+              $env:KV_MSI_TIMESTAMP_URL
+            }
+            else {
+              $env:KV_TIMESTAMP_URL
+            }
+            Write-Host "Signing MSI with dedicated MSI Key Vault certificate (policy=$($env:MSI_SIGNING_POLICY))"
+          }
+          else {
+            $vaultUrl = $env:AZURE_KEY_VAULT_URL
+            $certName = $env:AZURE_KEY_VAULT_CERTIFICATE
+            $tsaUrl = $env:KV_TIMESTAMP_URL
+            Write-Host "Signing MSI with agent Key Vault certificate (policy=$($env:MSI_SIGNING_POLICY))"
+          }
+
+          AzureSignTool sign -kvu $vaultUrl -kvc $certName -kvm `
+            -fd sha256 -tr $tsaUrl -td sha256 -v "dist\breeze-agent.msi"
           if ($LASTEXITCODE -ne 0) { throw "AzureSignTool failed for MSI with exit code $LASTEXITCODE" }
 
       - name: Remove PFX from disk
@@ -472,6 +571,8 @@ jobs:
         shell: pwsh
         env:
           DRY_RUN: ${{ inputs.dry-run }}
+          SIGNING_MODE: ${{ inputs.signing-mode }}
+          MSI_SIGNING_POLICY: ${{ inputs.msi-signing-policy }}
         run: |
           $ErrorActionPreference = "Stop"
           $dryRun = $env:DRY_RUN -eq "true"
@@ -498,6 +599,7 @@ jobs:
           }
 
           $lines = @()
+          $thumbprints = @{}
           foreach ($name in $expected) {
             $path = Join-Path "dist" $name
             if (-not (Test-Path $path) -or (Get-Item $path).Length -eq 0) {
@@ -528,8 +630,24 @@ jobs:
             if ($sig.Status -eq "UnknownError") {
               Write-Host "::warning::$name signed but root cert not yet trusted locally (Status: UnknownError). This is normal for new Azure Artifact Signing accounts."
             }
+            $thumbprints[$name] = $sig.SignerCertificate.Thumbprint
             $lines += "$name`twindows-authenticode-required"
-            Write-Host "Verified: $name - Status: $($sig.Status) - Signer: $($sig.SignerCertificate.Subject)"
+            Write-Host "Verified: $name - Status: $($sig.Status) - Signer: $($sig.SignerCertificate.Subject) - Thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          }
+
+          if (-not $dryRun -and $env:SIGNING_MODE -eq "azure-key-vault" -and $env:MSI_SIGNING_POLICY -eq "strict") {
+            $msiThumb = $thumbprints["breeze-agent.msi"]
+            foreach ($exe in @(
+              "breeze-agent-windows-amd64.exe",
+              "breeze-backup-windows-amd64.exe",
+              "breeze-watchdog-windows-amd64.exe",
+              "breeze-user-helper-windows-amd64.exe"
+            )) {
+              if ($thumbprints[$exe] -eq $msiThumb) {
+                throw "msi-signing-policy is 'strict', but breeze-agent.msi and $exe were signed by the same certificate (Thumbprint: $msiThumb)"
+              }
+            }
+            Write-Host "Verified distinct signing certificates: MSI ($msiThumb) != agent EXEs ($($thumbprints['breeze-agent-windows-amd64.exe']))"
           }
 
           New-Item -ItemType Directory -Force -Path "attest" | Out-Null

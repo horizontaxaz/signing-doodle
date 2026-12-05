@@ -73,7 +73,8 @@ release), so fleet trust is unchanged.
 | Input | Values | Notes |
 |---|---|---|
 | `version` | `X.Y.Z` or `X.Y.Z-suffix` (no leading `v`) | Must be an official Breeze release that publishes unsigned signing inputs. The run refuses to overwrite an existing `v<version>` release here. |
-| `signing-mode` | `azure-artifact-signing` (default), `pfx` | PFX is **legacy / internal-PKI only** — publicly trusted code-signing keys must live in HSMs (CA/B Forum, June 2023), so exportable PFX files are generally unavailable for new OV certs. |
+| `signing-mode` | `azure-artifact-signing` (default), `azure-key-vault`, `pfx` | PFX is **legacy / internal-PKI only** — publicly trusted code-signing keys must live in HSMs (CA/B Forum, June 2023), so exportable PFX files are generally unavailable for new OV certs. |
+| `msi-signing-policy` | `strict` (default), `fallback`, `same-as-agent` | Applies to `azure-key-vault`. `strict` requires a separate certificate (`AZURE_KEY_VAULT_MSI_CERTIFICATE`) for `breeze-agent.msi` and verifies its thumbprint differs from the agent EXEs; `fallback` uses the MSI cert if configured and otherwise falls back to the agent cert; `same-as-agent` always signs the MSI with the agent cert. |
 | `platforms` | `all` (default), `windows`, `macos` | Skip a platform **only if your fleet has no such devices** — a skipped platform's assets are absent from your release and those downloads will 404. A partial run also **consumes the version**: the release now exists, so a later run for the same version is refused and you would have to delete the release in the GitHub UI to add the other platform. |
 | `dry-run` | `false` (default), `true` | Download + verify + build with signing stubbed; no secrets or certs needed. Publishes nothing — assets land as the `dry-run-unsigned-assets` workflow artifact. Your manifest key is **never** used: the manifest is signed with a throwaway key generated in-run, and every asset is recorded `platformTrust: none`, so a dry-run bundle cannot be mistaken for a release. |
 
@@ -97,6 +98,25 @@ walks through creating each of these.
 | `AZURE_SIGNING_ENDPOINT` | Artifact Signing account endpoint, e.g. `https://eus.codesigning.azure.net` |
 | `AZURE_SIGNING_ACCOUNT_NAME` | Artifact Signing account name |
 | `AZURE_CERT_PROFILE` | Certificate profile name (one profile — this repo does not split prod/prerelease) |
+
+### Windows — `azure-key-vault` mode
+
+Uses OIDC federated credentials (`AZURE_CLIENT_ID`, `AZURE_TENANT_ID`) and
+`AzureSignTool`. The OIDC app needs **Key Vault Crypto User** and **Key Vault
+Certificate User** on every Key Vault referenced below.
+
+| Secret | Required | Value |
+|---|---|---|
+| `AZURE_CLIENT_ID` | Yes | App registration (client) ID with a GitHub OIDC federated credential for this repo |
+| `AZURE_TENANT_ID` | Yes | Entra tenant ID |
+| `AZURE_KEY_VAULT_URL` | Yes | Key Vault URL for the 4 agent EXEs, e.g. `https://<vault-name>.vault.azure.net` |
+| `AZURE_KEY_VAULT_CERTIFICATE` | Yes | Certificate name in `AZURE_KEY_VAULT_URL` used to sign the 4 agent EXEs |
+| `AZURE_KEY_VAULT_MSI_CERTIFICATE` | When `msi-signing-policy: strict` | Certificate name used to sign `breeze-agent.msi` (optional under `fallback`, ignored under `same-as-agent`) |
+| `AZURE_KEY_VAULT_MSI_URL` | Optional | Separate Key Vault URL for `AZURE_KEY_VAULT_MSI_CERTIFICATE`. Omit (or remove once consolidated) to look up the MSI certificate in `AZURE_KEY_VAULT_URL`. |
+
+Optional repository **variables** `KV_TIMESTAMP_URL` (default
+`http://timestamp.globalsign.com/tsa/r6advanced1`) and `KV_MSI_TIMESTAMP_URL`
+(defaults to `KV_TIMESTAMP_URL`) override the RFC 3161 timestamp servers.
 
 ### Windows — `pfx` mode (legacy / internal PKI only)
 
