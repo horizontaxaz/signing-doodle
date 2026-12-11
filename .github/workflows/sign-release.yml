@@ -1018,6 +1018,7 @@ jobs:
   publish:
     permissions:
       contents: write
+      packages: write
     name: Publish signed release
     needs: [validate, windows, macos]
     if: >-
@@ -1229,6 +1230,10 @@ jobs:
                   "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
                   "size": path.stat().st_size,
                   "platformTrust": trust,
+                  # This workflow only builds the self-host agent edition and
+                  # mirrors assets from the official self-host release. Breeze
+                  # v0.105+ requires edition="self-host" on manifest entries.
+                  "edition": "self-host",
               })
 
           manifest = {
@@ -1406,10 +1411,51 @@ jobs:
             --title "Breeze ${VERSION} (self-signed)" \
             --notes "Breeze ${VERSION} agent packages signed with this organization's certificates. Built from official unsigned artifacts of https://github.com/lanternops/breeze/releases/tag/v${VERSION}, verified against the official Ed25519 release manifest before signing."
 
+      - name: Stage binaries-init directory layout
+        if: inputs.dry-run == false
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: bash scripts/stage-binaries-dir.sh "$VERSION" release-assets staging
+
+      - name: Compute lowercase GHCR image name
+        if: inputs.dry-run == false
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}-binaries"
+          echo "IMAGE_REPO=${IMAGE_REPO}" >> "$GITHUB_ENV"
+          echo "Target image: ${IMAGE_REPO}"
+
+      - name: Set up Docker Buildx
+        if: inputs.dry-run == false
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry
+        if: inputs.dry-run == false
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push binaries-init image (GHCR)
+        id: push-binaries-image
+        if: inputs.dry-run == false
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: staging/
+          file: docker/Dockerfile.binaries
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE_REPO }}:${{ needs.validate.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.validate.outputs.version }}
+
       - name: Write instance configuration summary
         env:
           VERSION: ${{ needs.validate.outputs.version }}
           DRY_RUN: ${{ inputs.dry-run }}
+          IMAGE_DIGEST: ${{ steps.push-binaries-image.outputs.digest }}
         run: |
           set -euo pipefail
           pubkey="$(cat derived-public-key.txt)"
@@ -1418,6 +1464,20 @@ jobs:
             echo ""
             if [ "$DRY_RUN" = "true" ]; then
               echo "> **Dry run** — nothing was published. The binaries produced are **unsigned** and the key below is a throwaway generated in this run: your real manifest key was never loaded, so the \`dry-run-unsigned-assets\` artifact cannot be used as a release. Real runs print your real key here."
+              echo ""
+            else
+              echo "### Option A: Dockhand / Docker Compose (\`BINARY_SOURCE=local\`, private repo)"
+              echo ""
+              echo '```bash'
+              echo "BINARY_SOURCE=local"
+              echo "BINARY_GITHUB_REPOSITORY=${GITHUB_REPOSITORY}"
+              echo "BINARY_VERSION=${VERSION}"
+              echo "BREEZE_BINARIES_IMAGE_REF=${IMAGE_REPO}:${VERSION}@${IMAGE_DIGEST}"
+              echo "RELEASE_ARTIFACT_MANIFEST_PUBLIC_KEYS=${pubkey}"
+              echo "AGENT_AUTO_PROMOTE=false   # recommended: promote explicitly after verifying sync"
+              echo '```'
+              echo ""
+              echo "### Option B: Public GitHub Releases (\`BINARY_SOURCE=github\`)"
               echo ""
             fi
             echo '```bash'

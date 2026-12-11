@@ -1,0 +1,10 @@
+FROM alpine:3.24
+# Drop-in replacement for Breeze's official binaries-init image, bundling
+# self-signed binaries plus the verified Ed25519 release-artifact-manifest pair.
+COPY agent/ /binaries/agent/
+COPY viewer/ /binaries/viewer/
+COPY helper/ /binaries/helper/
+COPY VERSION /binaries/VERSION
+COPY release-artifact-manifest.json /binaries/release-artifact-manifest.json
+COPY release-artifact-manifest.json.ed25519 /binaries/release-artifact-manifest.json.ed25519
+ENTRYPOINT ["sh", "-ec", "rm -rf /target/agent /target/viewer /target/helper /target/VERSION /target/release-artifact-manifest.json /target/release-artifact-manifest.json.ed25519 && cp -r /binaries/* /target/ && echo 'Signed binaries synced to volume'"]

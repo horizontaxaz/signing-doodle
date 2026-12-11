@@ -35,6 +35,7 @@ jobs:
           set -euo pipefail
           bash -n scripts/generate-manifest-key.sh
           bash -n scripts/download-verified-asset.sh
+          bash -n scripts/stage-binaries-dir.sh
           node --check scripts/verify-manifest.mjs
 
       - name: Verifier self-test
@@ -60,12 +61,13 @@ jobs:
     needs: [lint]
     if: vars.DRY_RUN_VERSION != ''
     # A called workflow's jobs cannot hold more permission than the calling job
-    # grants. sign-release.yml declares `contents: write` (publish) and
-    # `id-token: write` (Azure OIDC); without them here the call is rejected
-    # against this workflow's top-level `contents: read`. A dry run exercises
-    # neither — it publishes nothing and skips every Azure step.
+    # grants. sign-release.yml declares `contents: write` + `packages: write`
+    # (publish) and `id-token: write` (Azure OIDC); without them here the call
+    # is rejected against this workflow's top-level `contents: read`. A dry run
+    # exercises none of them — it publishes nothing and skips every Azure step.
     permissions:
       contents: write
+      packages: write
       id-token: write
     uses: ./.github/workflows/sign-release.yml
     with:

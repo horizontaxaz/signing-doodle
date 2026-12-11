@@ -1,0 +1,203 @@
+name: Publish Binaries Init Image
+
+# Packages an already-signed release from this repository into a private GHCR
+# drop-in replacement for Breeze's `binaries-init` container. Useful for
+# Dockhand / Docker Compose deployments running `BINARY_SOURCE=local` while
+# keeping this repository private.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Already-signed release version in this repo (X.Y.Z or X.Y.Z-suffix, no leading v)'
+        required: true
+        type: string
+
+concurrency:
+  group: publish-binaries-image-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  publish-image:
+    name: Build & push GHCR binaries-init image
+    runs-on: ubuntu-latest
+    environment: signing
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout signing repo
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Validate version format
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$ ]]; then
+            echo "::error::version '$VERSION' is not X.Y.Z or X.Y.Z-suffix (no leading v)"
+            exit 1
+          fi
+
+      - name: Download signed release assets from this repo
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "v${VERSION}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir release-assets
+
+      - name: Verify signed manifest (and ensure edition=self-host)
+        env:
+          VERSION: ${{ inputs.version }}
+          RELEASE_MANIFEST_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_MANIFEST_ED25519_PRIVATE_KEY }}
+        run: |
+          node <<'NODE'
+          const {
+            createHash,
+            createPrivateKey,
+            createPublicKey,
+            sign,
+            verify,
+          } = require('node:crypto');
+          const { readFileSync, writeFileSync } = require('node:fs');
+          const { join } = require('node:path');
+
+          const raw = (process.env.RELEASE_MANIFEST_ED25519_PRIVATE_KEY ?? '').trim();
+          if (!raw) {
+            throw new Error('RELEASE_MANIFEST_ED25519_PRIVATE_KEY secret is not set');
+          }
+          const privateKey = raw.includes('BEGIN PRIVATE KEY')
+            ? createPrivateKey(raw)
+            : createPrivateKey({ key: Buffer.from(raw, 'base64'), format: 'der', type: 'pkcs8' });
+          const publicKey = createPublicKey(privateKey);
+          const rawPub = publicKey
+            .export({ format: 'der', type: 'spki' })
+            .subarray(-32)
+            .toString('base64');
+
+          const manifestPath = 'release-assets/release-artifact-manifest.json';
+          const sigPath = 'release-assets/release-artifact-manifest.json.ed25519';
+          const manifestBytes = readFileSync(manifestPath);
+          const signature = Buffer.from(readFileSync(sigPath, 'utf8').trim(), 'base64');
+
+          if (!verify(null, manifestBytes, publicKey, signature)) {
+            throw new Error('Existing release manifest Ed25519 signature did not verify against RELEASE_MANIFEST_ED25519_PRIVATE_KEY');
+          }
+
+          const manifest = JSON.parse(manifestBytes.toString('utf8'));
+          const expectedRepo = process.env.GITHUB_REPOSITORY;
+          const expectedRelease = `v${process.env.VERSION}`;
+          if (manifest.schemaVersion !== 1) {
+            throw new Error(`Unsupported schemaVersion: ${manifest.schemaVersion}`);
+          }
+          if (String(manifest.repository).toLowerCase() !== String(expectedRepo).toLowerCase()) {
+            throw new Error(`Manifest repository mismatch: expected ${expectedRepo}, got ${manifest.repository}`);
+          }
+          if (manifest.release !== expectedRelease) {
+            throw new Error(`Manifest release mismatch: expected ${expectedRelease}, got ${manifest.release}`);
+          }
+
+          let needsEditionPatch = false;
+          for (const asset of manifest.assets ?? []) {
+            const fileBytes = readFileSync(join('release-assets', asset.name));
+            const sha256 = createHash('sha256').update(fileBytes).digest('hex');
+            if (sha256 !== asset.sha256) {
+              throw new Error(`SHA-256 mismatch for ${asset.name}: manifest=${asset.sha256} actual=${sha256}`);
+            }
+            if (fileBytes.length !== asset.size) {
+              throw new Error(`Size mismatch for ${asset.name}: manifest=${asset.size} actual=${fileBytes.length}`);
+            }
+            if (asset.edition !== 'self-host') {
+              asset.edition = 'self-host';
+              needsEditionPatch = true;
+            }
+          }
+
+          if (needsEditionPatch) {
+            const sortKeys = (value) => {
+              if (Array.isArray(value)) return value.map(sortKeys);
+              if (value && typeof value === 'object') {
+                return Object.fromEntries(
+                  Object.keys(value).sort().map((k) => [k, sortKeys(value[k])])
+                );
+              }
+              return value;
+            };
+            const updatedBytes = Buffer.from(`${JSON.stringify(sortKeys(manifest), null, 2)}\n`);
+            const updatedSig = sign(null, updatedBytes, privateKey);
+            if (!verify(null, updatedBytes, publicKey, updatedSig)) {
+              throw new Error('Updated manifest self-verification failed');
+            }
+            writeFileSync(manifestPath, updatedBytes, { mode: 0o644 });
+            writeFileSync(sigPath, `${updatedSig.toString('base64')}\n`, { mode: 0o644 });
+            console.log('Stamped edition="self-host" on manifest entries and re-signed manifest (binary bytes unchanged)');
+          } else {
+            console.log('Manifest already carries edition="self-host" and verified cleanly');
+          }
+
+          writeFileSync('derived-public-key.txt', `${rawPub}\n`);
+          NODE
+
+      - name: Stage binaries-init directory layout
+        env:
+          VERSION: ${{ inputs.version }}
+        run: bash scripts/stage-binaries-dir.sh "$VERSION" release-assets staging
+
+      - name: Compute lowercase GHCR image name
+        run: |
+          set -euo pipefail
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}-binaries"
+          echo "IMAGE_REPO=${IMAGE_REPO}" >> "$GITHUB_ENV"
+          echo "Target image: ${IMAGE_REPO}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push binaries-init image
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: staging/
+          file: docker/Dockerfile.binaries
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ env.IMAGE_REPO }}:${{ inputs.version }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ inputs.version }}
+
+      - name: Write Dockhand configuration summary
+        env:
+          VERSION: ${{ inputs.version }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          pubkey="$(cat derived-public-key.txt)"
+          image_ref="${IMAGE_REPO}:${VERSION}@${DIGEST}"
+          {
+            echo "## Dockhand / Docker Compose configuration"
+            echo ""
+            echo "Set these environment variables on your Breeze stack (and add a \`ghcr.io\` registry credential with \`read:packages\` in Dockhand once):"
+            echo ""
+            echo '```bash'
+            echo "BINARY_SOURCE=local"
+            echo "BINARY_GITHUB_REPOSITORY=${GITHUB_REPOSITORY}"
+            echo "BINARY_VERSION=${VERSION}"
+            echo "BREEZE_BINARIES_IMAGE_REF=${image_ref}"
+            echo "RELEASE_ARTIFACT_MANIFEST_PUBLIC_KEYS=${pubkey}"
+            echo "AGENT_AUTO_PROMOTE=false   # recommended: promote explicitly after verifying"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
