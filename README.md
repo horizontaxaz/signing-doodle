@@ -181,4 +181,4 @@ manifest key), `checksums.txt`.
   (`docs/signing/ARTIFACT_SIGNING_OPERATIONS.md`, Model B).
 - **Key rotation**: when LanternOps rotates the official manifest key,
   `official-release-key.pub` changes here — pull template updates before
-  signing a release made with the new key.
+  signing a release made with the new key..
